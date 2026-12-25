@@ -1,0 +1,4 @@
+/target
+*.log
+# Kişisel ayarlar; örneği varsayilan.toml
+/config.toml

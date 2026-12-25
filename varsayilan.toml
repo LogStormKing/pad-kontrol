@@ -1,0 +1,63 @@
+# pad-kontrol ayarları. Kaydettiğinde uygulama birkaç saniye içinde yeniden okur.
+
+# Paneli açan tuş. Tepsi simgesi > "Paneli açan tuşu değiştir" ile de seçilir.
+# Seçenekler: sag-ctrl, sag-shift, caps, menu, scroll, insert, home, end, pageup, pagedown, f1 ... f24
+# Kısa basınca tuş kendi işini yapar, basılı tutunca panel açılır.
+tus = "sag-ctrl"
+
+# Caps Lock'u AutoHotkey gibi başka bir program yönetiyorsa true yap:
+# uygulama o zaman Caps'i yalnızca izler, diğer programın kısayolları bozulmaz.
+caps_baska_programda = false
+
+# Kenar şeritlerinin kalınlığı (pad boyutuna oran: 0.15 = %15)
+[kenar]
+sol = 0.14
+sag = 0.14
+ust = 0.20
+alt = 0.20
+
+[his]
+# Pad'i baştan sona kaydırınca ses/parlaklık yüzde kaç değişsin
+ses = 100.0
+parlaklik = 100.0
+# Alt kenarda kaç adımda baştan sona gidilsin (her adım bir ok tuşu)
+sarma_adimi = 12
+
+[renk]
+ses = "#39C5BB"
+parlaklik = "#E8C468"
+sarma = "#5FBF8F"
+butonlar = "#8FA8C8"
+
+# Üst şerit butonları, soldan sağa (1-8 tane).
+# ikon: "Segoe Fluent Icons" karakter kodu
+# eylem: "sessiz", "oynat", "sonraki", "onceki", "ac:program.exe"
+#        veya "win+shift+s" gibi bir kısayol
+[[buton]]
+ad = "Not"
+ikon = "E70B"
+eylem = "ac:notepad.exe"
+
+[[buton]]
+ad = "Ekran al"
+ikon = "E722"
+eylem = "win+shift+s"
+
+[[buton]]
+ad = "Masaüstü"
+ikon = "E7F4"
+eylem = "win+d"
+
+[[buton]]
+ad = "Oynat"
+ikon = "E768"
+eylem = "oynat"
+
+[[buton]]
+ad = "Sessiz"
+ikon = "E74F"
+eylem = "sessiz"
+
+# Bu programlardan biri açılırsa pad-kontrol kendini kapatır.
+[guvenlik]
+kapat = ["VALORANT.exe", "VALORANT-Win64-Shipping.exe"]
