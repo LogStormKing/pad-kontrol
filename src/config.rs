@@ -1,7 +1,7 @@
 use crate::{actions::Action, keys::Kind};
 use serde::Deserialize;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
     time::SystemTime,
 };
@@ -180,15 +180,16 @@ pub fn parse(text: &str) -> Result<Config, String> {
     Ok(c)
 }
 
-/// Uygulamanın yanındaki (geliştirirken proje kökündeki) config.toml.
+/// Uygulamanın yanındaki config.toml; cargo ile derlenmişse proje kökündeki.
 pub fn path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
-    exe.ancestors()
-        .skip(1)
-        .take(3)
-        .map(|d| d.join("config.toml"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| exe.with_file_name("config.toml"))
+    path_for(&std::env::current_exe().unwrap_or_default())
+}
+
+fn path_for(exe: &Path) -> PathBuf {
+    // <proje>/target/<profil>/pad-kontrol.exe
+    let target = exe.parent().and_then(Path::parent).filter(|d| d.ends_with("target"));
+    let root = target.and_then(Path::parent).map(|d| d.join("config.toml"));
+    root.filter(|p| p.exists()).unwrap_or_else(|| exe.with_file_name("config.toml"))
 }
 
 fn slot() -> &'static RwLock<Arc<Config>> {
@@ -233,6 +234,18 @@ mod tests {
             assert_eq!(parse(&with_trigger(DEFAULT, t)).unwrap().tus, t);
         }
         assert!(parse(&DEFAULT.replace("tus = \"sag-ctrl\"", "tus = \"a\"")).is_err());
+    }
+
+    #[test]
+    fn config_yalnizca_exe_yaninda_veya_proje_kokunde_aranir() {
+        let root = std::env::temp_dir().join(format!("pad-kontrol-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("config.toml"), DEFAULT).unwrap();
+        let cargo = path_for(&root.join("target/release/pad-kontrol.exe"));
+        let download = path_for(&root.join("indirilen/paket/pad-kontrol.exe"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(cargo, root.join("config.toml"));
+        assert_eq!(download, root.join("indirilen/paket/config.toml"));
     }
 
     #[test]

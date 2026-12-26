@@ -24,16 +24,16 @@ uses none of the original's code or artwork, and is not affiliated with or endor
 
 ## Install
 
-You need Windows 11, a laptop with a Precision Touchpad, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+You need Windows 11 on a laptop with a Precision Touchpad.
 
-```
-git clone https://github.com/LogStormKing/pad-kontrol
-cd pad-kontrol
-cargo build --release
-target\release\pad-kontrol.exe
-```
+1. Download the zip from the [Releases](../../releases) page.
+2. Unzip it to a folder you will keep, and run `pad-kontrol.exe`. No admin rights needed.
 
-It sits next to the clock as a turquoise icon. To start it with Windows, and to undo that:
+The program is not signed, so Windows may show a warning the first time. If you would rather not trust a download, build
+it yourself (see [Development](#development)).
+
+It sits next to the clock as a turquoise icon. To start it with Windows, and to undo that, run this in the
+same folder:
 
 ```
 powershell -ExecutionPolicy Bypass -File otomatik-baslat.ps1
@@ -87,12 +87,17 @@ to the desktop. These rules came out of that:
 
 ## Development
 
+You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
 ```
+git clone https://github.com/LogStormKing/pad-kontrol
+cd pad-kontrol
+cargo build --release
 cargo test
 target\release\pad-kontrol.exe --onizleme some-folder
 ```
 
-The second line saves pictures of the on-screen pad. The key handling is a small state machine in `src/keys.rs`, tested
+The last line saves pictures of the on-screen pad. The key handling is a small state machine in `src/keys.rs`, tested
 with 30,000 random key sequences, including ones where Windows loses events.
 
 ## License
