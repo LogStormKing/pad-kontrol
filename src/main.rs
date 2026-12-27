@@ -7,6 +7,7 @@ mod contacts;
 mod input;
 mod keys;
 mod log;
+mod mouse;
 mod overlay;
 mod touchpad;
 mod zones;
@@ -31,7 +32,7 @@ use windows::{
         System::{Com::*, Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, PCWSTR, w},
+    core::{HSTRING, w},
 };
 use zones::{Event, Zone};
 
@@ -51,10 +52,14 @@ const LINGER: Duration = Duration::from_millis(900);
 /// Kısa basışlarda ve kısayollarda panel bir an parlayıp sönmesin diye beklenen süre.
 /// Pad'e dokunulursa beklemeden açılır.
 const PANEL_DELAY: Duration = Duration::from_millis(180);
+/// Touchpad bu sürede bulunamazsa kullanıcıya söylenir.
+const PAD_PATIENCE: Duration = Duration::from_secs(30);
 
 struct App {
     hwnd: HWND,
     overlay: Overlay,
+    /// Göstergenin çıkacağı ekranın çalışma alanı.
+    work: RECT,
     rx: Receiver<Msg>,
     brightness_tx: Sender<u8>,
     audio: Option<IAudioEndpointVolume>,
@@ -67,6 +72,14 @@ struct App {
     animating: bool,
     config_time: Option<SystemTime>,
     picking_until: Option<Instant>,
+    /// Touchpad bulununca girdi thread'ine verilecek uç. None: thread çalışıyor.
+    waiting: Option<Sender<Msg>>,
+    started: Instant,
+    pad_warned: bool,
+    /// Uygulamayı kapatan hata.
+    failed: Option<String>,
+    /// Ekranda bildirilmiş ayar hatası; aynı hata tekrar tekrar gösterilmez.
+    config_error: Option<String>,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -88,7 +101,9 @@ impl App {
                 Msg::Hold(on) => {
                     self.held = on;
                     self.held_since = Instant::now();
-                    if !on {
+                    if on {
+                        self.retarget();
+                    } else {
                         self.view.finger = None;
                         self.view.zone = None;
                         // Yarım kalan buton seçimi iptal oldu, ekranda kalmasın.
@@ -109,7 +124,38 @@ impl App {
     fn animate(&mut self) {
         if !self.animating {
             self.animating = true;
+            self.retarget();
             unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, 15, None) };
+        }
+    }
+
+    /// Göstergeyi imlecin bulunduğu ekrana ve onun ölçeğine göre ayarlar.
+    fn retarget(&mut self) {
+        let (work, scale) = overlay::screen();
+        self.work = work;
+        if scale != self.overlay.scale()
+            && let Ok(o) = Overlay::new(scale)
+        {
+            self.overlay = o;
+        }
+    }
+
+    /// Hook'lar ancak touchpad bulununca kurulur. Oturum açılışında biraz geç hazır
+    /// olabilir, kapatılmış da olabilir: o zaman açılması beklenir.
+    fn look_for_pad(&mut self, pads: Vec<String>) {
+        if pads.is_empty() {
+            if !self.pad_warned && self.started.elapsed() > PAD_PATIENCE {
+                self.pad_warned = true;
+                log!("touchpad bulunamadı, bekleniyor");
+                self.notice(ICON_WARN, "Touchpad bulunamadı, bekleniyor", Duration::from_secs(6));
+            }
+            return;
+        }
+        let Some(tx) = self.waiting.take() else { return };
+        log!("touchpad: {pads:?}, tuş: {}, deneme modu: {}", config::get().tus.name(), actions::dry());
+        if let Err(e) = input::start(self.hwnd, tx) {
+            self.failed = Some(e);
+            unsafe { PostQuitMessage(0) };
         }
     }
 
@@ -126,6 +172,9 @@ impl App {
     }
 
     fn start_picking(&mut self) {
+        if self.waiting.is_some() {
+            return self.notice(ICON_WARN, "Önce touchpad bulunmalı", Duration::from_millis(2500));
+        }
         input::PICKING.store(true, Ordering::Relaxed);
         self.picking_until = Some(Instant::now() + PICK_TIME);
         self.notice(ICON_KEY, "Paneli açacak tuşa bas (Esc: vazgeç)", PICK_TIME);
@@ -163,7 +212,12 @@ impl App {
                         self.audio.as_ref().and_then(|a| unsafe { a.GetMasterVolumeLevelScalar() }.ok()).map(|v| v * 100.0)
                     }
                     Zone::Brightness => actions::brightness().ok().map(f32::from),
-                    _ => return,
+                    // İlk adıma kadar gösterilecek bir şey yok; önceki hareketin göstergesi geri gelmesin.
+                    Zone::Seek => {
+                        self.view.pill = Pill::None;
+                        return;
+                    }
+                    Zone::Buttons | Zone::Center => return,
                 };
                 match self.value {
                     Some(value) => self.show(Pill::Slider { zone: Some(z), value }),
@@ -201,9 +255,14 @@ impl App {
     }
 
     fn fire(&mut self, i: usize) {
-        let c = config::get();
         // Ayarlar tam bu sırada değişmiş olabilir.
-        let Some(b) = c.buton.get(i) else { return };
+        if let Some(b) = config::get().buton.get(i) {
+            log!("buton {i} ({}){}", b.ad, if actions::dry() { " - deneme, gönderilmedi" } else { "" });
+            self.press(b);
+        }
+    }
+
+    fn press(&mut self, b: &config::Button) {
         let Ok(action) = Action::parse(&b.eylem) else { return };
         let mut text = b.ad.clone();
         if actions::dry() {
@@ -221,8 +280,10 @@ impl App {
             }
             .into();
         }
-        log!("buton {i} ({}){}", b.ad, if actions::dry() { " - deneme, gönderilmedi" } else { "" });
-        action.run();
+        if !action.run() {
+            log!("açılamadı: {}", b.eylem);
+            return self.notice(ICON_WARN, format!("Açılamadı: {}", b.ad), Duration::from_millis(2500));
+        }
         self.show(Pill::Label { icon: b.ikon.clone(), text });
     }
 
@@ -241,9 +302,9 @@ impl App {
         ease(&mut self.view.pad_alpha, pad_on);
         ease(&mut self.view.pill_alpha, pill_on);
 
-        if self.overlay.render(&self.view, &config::get()).is_err() || self.overlay.present(self.hwnd).is_err() {
+        if self.overlay.render(&self.view, &config::get()).is_err() || self.overlay.present(self.hwnd, &self.work).is_err() {
             // Aygıt kaybı (ör. GPU geçişi): yüzeyi yeniden kur.
-            if let Ok(o) = Overlay::new(dpi_scale()) {
+            if let Ok(o) = Overlay::new(self.overlay.scale()) {
                 self.overlay = o;
             }
         }
@@ -260,25 +321,29 @@ impl App {
     }
 
     fn housekeeping(&mut self) {
+        if self.waiting.is_some() {
+            self.look_for_pad(touchpad::describe());
+        }
         if self.picking_until.is_some_and(|t| Instant::now() > t) {
             self.picking_until = None;
             input::PICKING.store(false, Ordering::Relaxed);
         }
         let before = config::get().tus;
-        if let Err(e) = config::reload(&mut self.config_time) {
+        let error = config::reload(&mut self.config_time).err();
+        if let Some(e) = &error
+            && error != self.config_error
+        {
             log!("config.toml: {e}");
             self.notice(ICON_WARN, "config.toml hatalı", Duration::from_secs(4));
-        } else if config::get().tus != before {
+        }
+        self.config_error = error;
+        if config::get().tus != before {
             tray(self.hwnd, NIM_MODIFY);
         }
         if blocked_program_running() {
             unsafe { PostQuitMessage(0) };
         }
     }
-}
-
-fn dpi_scale() -> f32 {
-    unsafe { GetDpiForSystem() as f32 / 96.0 }
 }
 
 fn blocked_program_running() -> bool {
@@ -350,8 +415,7 @@ fn tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         match pick.0 as usize {
             MENU_CONFIG => {
-                let file = HSTRING::from(format!("\"{}\"", config::path().display()));
-                ShellExecuteW(None, w!("open"), w!("notepad.exe"), &file, PCWSTR::null(), SW_SHOWNORMAL);
+                actions::open("notepad.exe", &format!("\"{}\"", config::path().display()));
             }
             MENU_KEY => with(App::start_picking),
             MENU_EXIT => PostQuitMessage(0),
@@ -402,19 +466,6 @@ fn run() -> Result<(), String> {
     let mut config_time = None;
     config::reload(&mut config_time).map_err(|e| format!("config.toml okunamadı:\n{e}"))?;
     log::init();
-    // Oturum açılışında touchpad biraz geç hazır olabilir.
-    let mut pads = touchpad::describe();
-    for _ in 0..30 {
-        if !pads.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-        pads = touchpad::describe();
-    }
-    log!("touchpad: {pads:?}, tuş: {}, deneme modu: {}", config::get().tus.name(), actions::dry());
-    if pads.is_empty() {
-        return Err("Precision Touchpad bulunamadı.".into());
-    }
     if blocked_program_running() {
         return Ok(());
     }
@@ -428,9 +479,11 @@ fn run() -> Result<(), String> {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         let (tx, rx) = channel();
+        let (work, scale) = overlay::screen();
         APP.set(Some(App {
             hwnd,
-            overlay: Overlay::new(dpi_scale()).map_err(err)?,
+            overlay: Overlay::new(scale).map_err(err)?,
+            work,
             rx,
             brightness_tx: actions::brightness_worker(),
             audio: None,
@@ -442,8 +495,13 @@ fn run() -> Result<(), String> {
             animating: false,
             config_time,
             picking_until: None,
+            waiting: Some(tx),
+            started: Instant::now(),
+            pad_warned: false,
+            failed: None,
+            config_error: None,
         }));
-        input::start(hwnd, tx)?;
+        with(|a| a.look_for_pad(touchpad::describe()));
         SetTimer(Some(hwnd), TIMER_HOUSEKEEPING, 2000, None);
         tray(hwnd, NIM_ADD);
 
@@ -453,9 +511,8 @@ fn run() -> Result<(), String> {
             DispatchMessageW(&m);
         }
         tray(hwnd, NIM_DELETE);
-        APP.set(None);
+        APP.take().and_then(|a| a.failed).map_or(Ok(()), Err)
     }
-    Ok(())
 }
 
 fn main() {
@@ -480,5 +537,98 @@ fn main() {
     if let Err(e) = run() {
         unsafe { MessageBoxW(None, &HSTRING::from(e), w!("pad-kontrol"), MB_ICONERROR) };
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(pill: Pill) -> App {
+        App {
+            hwnd: HWND::default(),
+            overlay: Overlay::new(1.0).unwrap(),
+            work: RECT::default(),
+            rx: channel().1,
+            brightness_tx: channel().0,
+            audio: None,
+            view: View { pill, ..Default::default() },
+            held: true,
+            held_since: Instant::now(),
+            value: None,
+            pill_until: Instant::now(),
+            animating: false,
+            config_time: None,
+            picking_until: None,
+            waiting: None,
+            started: Instant::now(),
+            pad_warned: false,
+            failed: None,
+            config_error: None,
+        }
+    }
+
+    #[test]
+    fn sarma_baslayinca_eski_ses_cubugu_kalkar() {
+        let mut a = app(Pill::Slider { zone: Some(Zone::Volume), value: 71.0 });
+        a.gesture(Event::Begin(Zone::Seek));
+        assert!(matches!(a.view.pill, Pill::None));
+    }
+
+    #[test]
+    fn ortaya_dokunmak_son_bilgiyi_silmez() {
+        let mut a = app(Pill::Label { icon: "E722".into(), text: "Ekran al".into() });
+        a.gesture(Event::Begin(Zone::Center));
+        assert!(matches!(a.view.pill, Pill::Label { .. }));
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+
+    /// Test exe'si asıl exe ile aynı bağlayıcı ayarlarıyla derlenir (.cargo/config.toml).
+    #[test]
+    fn exe_yanindaki_sahte_dll_yuklenmez() {
+        let dir = std::env::temp_dir().join(format!("pad-kontrol-dll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("deneme.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        for dll in ["hid.dll", "d2d1.dll", "dwrite.dll"] {
+            std::fs::write(dir.join(dll), "sahte").unwrap();
+        }
+        // Bozuk DLL uyarı penceresi açıp testi bekletmesin.
+        unsafe { SetErrorMode(0x8003) };
+        let status = std::process::Command::new(&exe).arg("--list").stdout(std::process::Stdio::null()).status();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn gosterge_bulundugu_ekranin_olcegine_uyar() {
+        let mut a = app(Pill::None);
+        a.overlay = Overlay::new(3.75).unwrap();
+        a.retarget();
+        assert_eq!(a.overlay.scale(), overlay::screen().1);
+    }
+
+    #[test]
+    fn touchpad_yoksa_kapanmaz_bekler() {
+        let mut a = app(Pill::None);
+        a.waiting = Some(channel().0);
+        a.look_for_pad(vec![]);
+        assert!(matches!(a.view.pill, Pill::None), "hemen uyarmamalı");
+        a.started = Instant::now().checked_sub(PAD_PATIENCE * 2).unwrap();
+        a.look_for_pad(vec![]);
+        assert!(a.failed.is_none());
+        assert!(a.waiting.is_some());
+        assert!(matches!(a.view.pill, Pill::Label { .. }), "bir kez haber vermeli");
+    }
+
+    #[test]
+    fn acilamayan_program_ekranda_soylenir() {
+        let mut a = app(Pill::None);
+        a.press(&config::Button { ad: "Deneme".into(), ikon: "E70B".into(), eylem: "ac:pad-kontrol-olmayan-program.exe".into() });
+        assert!(matches!(&a.view.pill, Pill::Label { icon, .. } if icon == ICON_WARN));
     }
 }

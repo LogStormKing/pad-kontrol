@@ -15,7 +15,7 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::*,
         },
-        UI::WindowsAndMessaging::*,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, Result, w},
 };
@@ -46,9 +46,46 @@ pub struct View {
     pub pill: Pill,
 }
 
-pub struct Overlay {
+/// Belleğe çizim için GDI yüzeyi.
+struct Surface {
     dc: HDC,
+    bmp: HBITMAP,
     bits: *mut c_void,
+}
+
+impl Surface {
+    fn new(size: SIZE) -> Result<Surface> {
+        unsafe {
+            let mut s = Surface { dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), bits: null_mut() };
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size.cx,
+                    biHeight: -size.cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            s.bmp = CreateDIBSection(Some(s.dc), &bmi, DIB_RGB_COLORS, &mut s.bits, None, 0)?;
+            SelectObject(s.dc, s.bmp.into());
+            Ok(s)
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            // Bitmap ancak seçili olduğu DC silindikten sonra silinebilir.
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bmp.into());
+        }
+    }
+}
+
+pub struct Overlay {
     size: SIZE,
     scale: f32,
     rt: ID2D1DCRenderTarget,
@@ -56,6 +93,8 @@ pub struct Overlay {
     text: IDWriteTextFormat,
     small: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    /// Sonda durur: çizim hedefi yüzeyden önce bırakılmalı.
+    surface: Surface,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
@@ -83,21 +122,7 @@ impl Overlay {
     pub fn new(scale: f32) -> Result<Self> {
         unsafe {
             let size = SIZE { cx: (W * scale).ceil() as i32, cy: (H * scale).ceil() as i32 };
-            let dc = CreateCompatibleDC(None);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size.cx,
-                    biHeight: -size.cy,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = null_mut();
-            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            SelectObject(dc, bmp.into());
+            let surface = Surface::new(size)?;
 
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let rt = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -108,7 +133,7 @@ impl Overlay {
                 dpiY: 96.0,
                 ..Default::default()
             })?;
-            rt.BindDC(dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
+            rt.BindDC(surface.dc, &RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.SetTransform(&Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: 0.0, m32: 0.0 });
             let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
@@ -119,11 +144,12 @@ impl Overlay {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                // Sığmayan yazı iki yandan kesilmesin, sonuna "…" gelsin.
+                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                f.SetTrimming(&trim, &dw.CreateEllipsisTrimmingSign(&f)?)?;
                 Ok(f)
             };
             Ok(Overlay {
-                dc,
-                bits,
                 size,
                 scale,
                 rt,
@@ -131,8 +157,13 @@ impl Overlay {
                 text: format("Segoe UI Variable Text", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 small: format("Segoe UI Variable Small", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 icon: format("Segoe Fluent Icons", 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                surface,
             })
         }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     fn color(&self, rgb: u32, a: f32) -> &ID2D1SolidColorBrush {
@@ -278,21 +309,19 @@ impl Overlay {
         self.write(text, &self.text, rect(r.left + 46.0, r.top, r.right - r.left - 60.0, 46.0), WHITE, a);
     }
 
-    /// Çizimi ana ekranın alt ortasına basar.
-    pub fn present(&self, hwnd: HWND) -> Result<()> {
+    /// Çizimi verilen çalışma alanının alt ortasına basar.
+    pub fn present(&self, hwnd: HWND, wa: &RECT) -> Result<()> {
         unsafe {
-            let mut wa = RECT::default();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
             let pos = POINT { x: (wa.left + wa.right - self.size.cx) / 2, y: wa.bottom - self.size.cy - (8.0 * self.scale) as i32 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&self.size), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
+            UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&self.size), Some(self.surface.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
         }
     }
 
     /// Çizimi düz bir arka plan üzerine BMP olarak kaydeder (`--onizleme`).
     pub fn save_bmp(&self, path: &std::path::Path, bg: [u8; 3]) -> std::io::Result<()> {
         let (w, h) = (self.size.cx as usize, self.size.cy as usize);
-        let src = unsafe { std::slice::from_raw_parts(self.bits as *const u8, w * h * 4) };
+        let src = unsafe { std::slice::from_raw_parts(self.surface.bits as *const u8, w * h * 4) };
         let mut out = Vec::with_capacity(54 + src.len());
         out.extend(b"BM");
         out.extend((54 + src.len() as u32).to_le_bytes());
@@ -313,10 +342,46 @@ impl Overlay {
     }
 }
 
-impl Drop for Overlay {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.dc);
+/// İmlecin bulunduğu ekranın çalışma alanı ve ölçeği.
+pub fn screen() -> (RECT, f32) {
+    unsafe {
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (info.rcWork, x as f32 / 96.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
+
+    #[test]
+    fn yuzeyi_yeniden_kurmak_bellek_sizdirmaz() {
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let before = count();
+        for _ in 0..100 {
+            Overlay::new(1.0).unwrap();
         }
+        assert!(count() < before + 50, "GDI nesnesi {before} -> {}", count());
+    }
+
+    #[test]
+    fn uzun_buton_adinin_basi_gorunur() {
+        let mut c = config::parse(config::DEFAULT).unwrap();
+        let o = Overlay::new(1.0).unwrap();
+        let mut draw = |name: String| {
+            c.buton[0].ad = name;
+            o.render(&View { pill_alpha: 1.0, pill: Pill::Buttons(None), ..Default::default() }, &c).unwrap();
+            unsafe { std::slice::from_raw_parts(o.surface.bits as *const u8, (o.size.cx * o.size.cy * 4) as usize) }.to_vec()
+        };
+        // Yalnızca ilk iki karakterin sırası farklı, yani genişlikleri aynı: baş taraf kesiliyorsa aynı görünürler.
+        let rest = "0".repeat(40);
+        assert!(draw(format!("18{rest}")) != draw(format!("81{rest}")));
     }
 }

@@ -17,7 +17,7 @@ ust = 0.20
 alt = 0.20
 
 [his]
-# Pad'i baştan sona kaydırınca ses/parlaklık yüzde kaç değişsin
+# Pad'i baştan sona kaydırınca ses/parlaklık yüzde kaç değişsin (1-1000)
 ses = 100.0
 parlaklik = 100.0
 # Alt kenarda kaç adımda baştan sona gidilsin (her adım bir ok tuşu)
@@ -31,8 +31,10 @@ butonlar = "#8FA8C8"
 
 # Üst şerit butonları, soldan sağa (1-8 tane).
 # ikon: "Segoe Fluent Icons" karakter kodu
-# eylem: "sessiz", "oynat", "sonraki", "onceki", "ac:program.exe"
+# eylem: "sessiz", "oynat", "sonraki", "onceki", "ac:program.exe argümanlar"
 #        veya "win+shift+s" gibi bir kısayol
+# Program adı Windows'ta aranır, pad-kontrol'un klasöründe aranmaz. Bulunmazsa tam yolu
+# tek tırnakla yaz: 'ac:C:\Programlar\program.exe'
 [[buton]]
 ad = "Not"
 ikon = "E70B"

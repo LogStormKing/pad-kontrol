@@ -40,6 +40,9 @@ powershell -ExecutionPolicy Bypass -File otomatik-baslat.ps1
 powershell -ExecutionPolicy Bypass -File otomatik-baslat.ps1 -Kaldir
 ```
 
+The script warns you if other accounts on the computer can change that folder. If you share the computer, move the folder
+to a place only you can write to.
+
 ## Choose your own key and buttons
 
 The default key is **Right Ctrl**. To change it, click the tray icon, pick *Paneli açan tuşu değiştir* and press the key
@@ -56,8 +59,11 @@ read again a few seconds after you save it. The buttons on the top strip are you
 [[buton]]
 ad = "Task view"
 ikon = "E7C4"            # a Segoe Fluent Icons code
-eylem = "win+tab"        # a shortcut, "ac:program.exe", "sessiz" (mute), "oynat" (play/pause), "sonraki" or "onceki"
+eylem = "win+tab"        # a shortcut, "ac:program.exe arguments", "sessiz" (mute), "oynat" (play/pause), "sonraki" or "onceki"
 ```
+
+A bare name such as `notepad.exe` is looked up in Windows, never in the folder pad-kontrol sits in. For any other
+program write the full path in single quotes: `'ac:C:\Tools\program.exe'`.
 
 Edge widths, sensitivity and colours are there too. [varsayilan.toml](varsayilan.toml) has all settings with comments.
 
@@ -76,11 +82,15 @@ to the desktop. These rules came out of that:
 - Palms, extra fingers and fingers that were already on the pad are ignored.
 - `pad-kontrol.exe --deneme` is a trial mode: you see the pad, but no commands are sent.
 - `pad-kontrol.log` records what the app decided. It never records the keys you type, and nothing leaves your computer.
+  The log of the previous run is kept as `pad-kontrol.onceki.log`.
 
 ## Limits
 
 - Windows does not pass key presses to it while a window running as administrator is in front.
+- With Right Ctrl or Right Shift as the key, that key does not combine with a mouse: use the left one for Ctrl + click,
+  Shift + click and Ctrl + scroll.
 - Brightness works on the built-in screen only.
+- If the touchpad is missing or turned off, it says so after 30 seconds and keeps waiting for it.
 - It closes itself when a program listed under `[guvenlik]` starts. Valorant is on the list, because its anti-cheat is
   strict about programs that listen to input. I cannot promise how any anti-cheat will react.
 - Tested on one laptop, an ASUS ROG Strix (G733PZ).
@@ -99,6 +109,9 @@ target\release\pad-kontrol.exe --onizleme some-folder
 
 The last line saves pictures of the on-screen pad. The key handling is a small state machine in `src/keys.rs`, tested
 with 30,000 random key sequences, including ones where Windows loses events.
+
+A plain release build contains the path of your user folder. To build an exe for sharing, without it, run
+`powershell -ExecutionPolicy Bypass -File surum-derle.ps1`.
 
 ## License
 

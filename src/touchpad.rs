@@ -1,7 +1,12 @@
 //! Precision Touchpad raporlarını Raw Input ile okur.
 
 use crate::contacts::{Contacts, Touch};
-use std::{collections::HashMap, ffi::c_void, mem::size_of, time::Instant};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    mem::size_of,
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Devices::HumanInterfaceDevice::*,
     Foundation::*,
@@ -124,6 +129,11 @@ impl Touchpad {
 
     pub fn touching(&self) -> bool {
         self.contacts.any() && self.last.is_some_and(|t| t.elapsed().as_millis() < STALE_MS)
+    }
+
+    /// Son rapordan beri geçen süre.
+    pub fn quiet(&self) -> Duration {
+        self.last.map_or(Duration::MAX, |t| t.elapsed())
     }
 
     /// WM_INPUT mesajını işler; touchpad raporuysa ana parmağın durumunu verir.

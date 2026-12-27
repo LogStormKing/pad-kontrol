@@ -7,6 +7,7 @@ use crate::{
     contacts::Touch,
     keys::{Key, Keys, Mode, Verdict},
     log,
+    mouse::{Clicks, Input, Pad},
     touchpad::Touchpad,
     zones::{Event, Gesture},
 };
@@ -21,7 +22,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::LibraryLoader::GetModuleHandleW,
+        Security::TOKEN_QUERY,
+        System::{LibraryLoader::GetModuleHandleW, StationsAndDesktops::*, Threading::*},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{Result, w},
@@ -49,9 +51,6 @@ pub static PICKING: AtomicBool = AtomicBool::new(false);
 /// - Yoğun yükte (ör. oturum açılışı) Windows geç cevap veren hook'u sessizce kaldırabilir.
 const REHOOK: Duration = Duration::from_secs(5);
 
-/// Dokunuşla yapılan tıklama, parmak kalktıktan biraz sonra gelir.
-const TAP_GRACE: Duration = Duration::from_millis(350);
-
 struct State {
     ui: isize,
     tx: Sender<Msg>,
@@ -61,8 +60,7 @@ struct State {
     /// Arayüze bildirilen son durum.
     held: bool,
     start: Instant,
-    last_touch: Option<Instant>,
-    swallowed_buttons: u8,
+    clicks: Clicks,
     hooks: [Option<HHOOK>; 2],
     hooked_at: Instant,
 }
@@ -74,6 +72,21 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 impl State {
+    fn new(ui: isize, tx: Sender<Msg>) -> State {
+        State {
+            ui,
+            tx,
+            pad: Touchpad::default(),
+            gesture: Gesture::default(),
+            keys: Keys::default(),
+            held: false,
+            start: Instant::now(),
+            clicks: Clicks::default(),
+            hooks: [None; 2],
+            hooked_at: Instant::now(),
+        }
+    }
+
     fn post(&self, m: Msg) {
         if self.tx.send(m).is_ok() {
             unsafe {
@@ -105,6 +118,7 @@ impl State {
         }
         self.held = held;
         self.gesture.reset();
+        self.clicks.reset_finger();
         if held {
             self.pad.ignore_current();
         }
@@ -116,11 +130,56 @@ impl State {
         log!("panel {why}");
         self.post(Msg::Hold(held));
     }
+
+    /// Panel açıkken gelen her touchpad raporunda çağrılır.
+    fn touched(&mut self, touches: Vec<Touch>) {
+        // Avuç içi ve tuştan önce duran parmak da rapor üretir; onlar kısa basışı bozmasın.
+        if !touches.is_empty() {
+            self.keys.mark_used();
+        }
+        let c = config::get();
+        for t in touches {
+            self.clicks.finger(matches!(t, Touch::At(..)), self.start.elapsed());
+            self.post(Msg::Finger(if let Touch::At(x, y) = t { Some((x, y)) } else { None }));
+            for e in self.gesture.update(t, &c) {
+                if !matches!(e, Event::Slide(..)) {
+                    log!("{e:?} {t:?}");
+                }
+                self.post(Msg::Gesture(e));
+            }
+        }
+    }
 }
 
 fn other_modifier_down(trigger: VIRTUAL_KEY) -> bool {
     let all = [VK_SHIFT, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LWIN, VK_RWIN];
     all.iter().filter(|k| **k != trigger).any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
+/// Hook'lar şu an tuşları göremiyor olabilir mi? Kilit ve UAC ekranında, bir de yönetici
+/// olarak çalışan pencere öndeyken Windows olayları bize iletmez.
+fn blind() -> bool {
+    unsafe {
+        let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return true };
+        let _ = CloseDesktop(desktop);
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid != 0 && above_us(pid)
+    }
+}
+
+/// Süreç bizden yüksek yetkiyle mi çalışıyor? Öyleyse Windows yetki bilgisini okutmaz.
+fn above_us(pid: u32) -> bool {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let mut token = HANDLE::default();
+        let denied = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err();
+        let _ = CloseHandle(process);
+        if !denied {
+            let _ = CloseHandle(token);
+        }
+        denied
+    }
 }
 
 /// Kendi gönderdiğimiz ve başka programların ürettiği girdilere karışılmaz.
@@ -186,31 +245,21 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if foreign(e.dwExtraInfo, e.flags & LLMHF_INJECTED != 0) {
         return next();
     }
+    let input = match w.0 as u32 {
+        WM_MOUSEMOVE => Input::Move,
+        WM_LBUTTONDOWN => Input::Down(1),
+        WM_RBUTTONDOWN => Input::Down(2),
+        WM_MBUTTONDOWN => Input::Down(4),
+        WM_LBUTTONUP => Input::Up(1),
+        WM_RBUTTONUP => Input::Up(2),
+        WM_MBUTTONUP => Input::Up(4),
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Input::Wheel,
+        _ => Input::Other,
+    };
     let swallow = with(|s| {
-        let recent = s.last_touch.is_some_and(|t| t.elapsed() < TAP_GRACE);
-        let bit = match w.0 as u32 {
-            WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
-            WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
-            WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
-            _ => 0,
-        };
-        match w.0 as u32 {
-            WM_MOUSEMOVE => s.held && s.pad.touching(),
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                if recent {
-                    s.swallowed_buttons |= bit;
-                } else {
-                    s.swallowed_buttons &= !bit;
-                }
-                recent
-            }
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                let ours = s.swallowed_buttons & bit != 0;
-                s.swallowed_buttons &= !bit;
-                ours
-            }
-            _ => false,
-        }
+        let now = s.start.elapsed();
+        let pad = Pad { open: s.held, touching: s.pad.touching(), quiet: s.pad.quiet() };
+        s.clicks.swallow(input, pad, now)
     });
     if swallow == Some(true) { LRESULT(1) } else { next() }
 }
@@ -221,28 +270,19 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             with(|s| {
                 // Panel kapalıyken de okunur: tuşa basıldığında pad'de ne durduğunu bilmek için.
                 let touches = s.pad.read(l);
-                if !s.held {
-                    return;
-                }
-                s.last_touch = Some(Instant::now());
-                s.keys.mark_used();
-                let c = config::get();
-                for t in touches {
-                    s.post(Msg::Finger(if let Touch::At(x, y) = t { Some((x, y)) } else { None }));
-                    for e in s.gesture.update(t, &c) {
-                        if !matches!(e, Event::Slide(..)) {
-                            log!("{e:?} {t:?}");
-                        }
-                        s.post(Msg::Gesture(e));
-                    }
+                if s.held {
+                    s.touched(touches);
                 }
             });
         }
         WM_TIMER => {
             with(|s| {
+                if s.keys.mode() == Mode::Chord && blind() {
+                    s.keys.mark_blind();
+                }
                 s.keys.expire(s.start.elapsed());
                 s.sync();
-                if s.keys.mode() == Mode::Idle && s.hooked_at.elapsed() > REHOOK {
+                if matches!(s.keys.mode(), Mode::Idle | Mode::Plain) && s.hooked_at.elapsed() > REHOOK {
                     let _ = s.rehook();
                 }
             });
@@ -270,19 +310,7 @@ pub fn start(ui: HWND, tx: Sender<Msg>) -> std::result::Result<(), String> {
     let ui = ui.0 as isize;
     let (ready, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        STATE.set(Some(State {
-            ui,
-            tx,
-            pad: Touchpad::default(),
-            gesture: Gesture::default(),
-            keys: Keys::default(),
-            held: false,
-            start: Instant::now(),
-            last_touch: None,
-            swallowed_buttons: 0,
-            hooks: [None; 2],
-            hooked_at: Instant::now(),
-        }));
+        STATE.set(Some(State::new(ui, tx)));
         let r = setup().map_err(|e| e.to_string());
         let ok = r.is_ok();
         let _ = ready.send(r);
@@ -292,4 +320,53 @@ pub fn start(ui: HWND, tx: Sender<Msg>) -> std::result::Result<(), String> {
         }
     });
     wait.recv().map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::Kind;
+
+    /// Caps Lock gibi bir tuşa basılır, pad'den raporlar gelir, tuş 100 ms sonra bırakılır.
+    fn short_press(touches: Vec<Touch>) -> Verdict {
+        let mut s = State::new(0, std::sync::mpsc::channel().0);
+        s.keys.event(Key::Trigger, true, false, Kind::Tap, Duration::ZERO);
+        s.touched(touches);
+        s.keys.event(Key::Trigger, false, false, Kind::Tap, Duration::from_millis(100))
+    }
+
+    #[test]
+    fn pad_uzerinde_duran_avuc_kisa_basisi_yutmaz() {
+        // Avuç içi ve tuştan önce duran parmak rapor üretir ama dokunuş sayılmaz.
+        assert_eq!(short_press(vec![]), Verdict::Tap);
+    }
+
+    /// Hook'u sisteme olay göndermeden, doğrudan çağırır.
+    fn hook_swallows(msg: u32) -> bool {
+        let e = MSLLHOOKSTRUCT::default();
+        unsafe { mouse(0, WPARAM(msg as usize), LPARAM(&e as *const _ as isize)) }.0 == 1
+    }
+
+    #[test]
+    fn fare_hooku_yalniz_dokunus_tiklamasini_yutar() {
+        STATE.set(Some(State::new(0, std::sync::mpsc::channel().0)));
+        for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEWHEEL] {
+            assert!(!hook_swallows(msg), "gerçek fare olayı {msg:#x} yutuldu");
+        }
+        with(|s| s.touched(vec![Touch::At(0.5, 0.5), Touch::Lifted]));
+        assert!(hook_swallows(WM_LBUTTONDOWN));
+        assert!(hook_swallows(WM_LBUTTONUP));
+        assert!(!hook_swallows(WM_LBUTTONDOWN), "aynı dokunuş ikinci tıklamayı yutmamalı");
+        STATE.set(None);
+    }
+
+    #[test]
+    fn kendi_yetkimizdeki_surec_yuksek_sayilmaz() {
+        assert!(!above_us(std::process::id()));
+    }
+
+    #[test]
+    fn parmak_pade_degerse_kisa_basis_tusun_isini_yapmaz() {
+        assert_eq!(short_press(vec![Touch::At(0.5, 0.5)]), Verdict::Pass);
+    }
 }

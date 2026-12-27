@@ -10,8 +10,12 @@ use std::time::Duration;
 const PAD_LOST: Duration = Duration::from_millis(1500);
 /// Bundan kısa ve pad'e dokunulmayan basış, tuşun kendi işini yapar (ör. Caps Lock).
 const TAP: Duration = Duration::from_millis(250);
-/// Kısayol sırasında tekrar olmadığı için daha uzun beklenir.
-const CHORD_LOST: Duration = Duration::from_secs(3);
+/// Kısayol sırasında tekrar olmadığı için daha uzun beklenir: Sağ Ctrl basılı tutulup
+/// C ile V arasında birkaç saniye geçebilir.
+const CHORD_LOST: Duration = Duration::from_secs(10);
+/// Hook'lar bu sırada tuşları göremediyse bırakma büyük ihtimalle kaçmıştır, daha az beklenir.
+const CHORD_LOST_BLIND: Duration = Duration::from_secs(3);
+const VK_ESC: u16 = 0x1B;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Key {
@@ -63,6 +67,8 @@ pub struct Keys {
     pressed: Duration,
     /// Bu basışta pad kullanıldı mı?
     used: bool,
+    /// Bu basışta hook'lar bir süre kör kaldı mı?
+    blind: bool,
 }
 
 impl Keys {
@@ -72,6 +78,11 @@ impl Keys {
 
     pub fn mark_used(&mut self) {
         self.used = true;
+    }
+
+    /// Hook'lar bir süre tuşları göremedi: bırakma olayı kaçmış olabilir.
+    pub fn mark_blind(&mut self) {
+        self.blind = true;
     }
 
     pub fn event(&mut self, key: Key, down: bool, other_modifier: bool, kind: Kind, now: Duration) -> Verdict {
@@ -93,7 +104,7 @@ impl Keys {
                     Verdict::Pass
                 }
                 Mode::Idle => {
-                    *self = Keys { mode: Mode::Pad, last: now, pressed: now, used: false };
+                    *self = Keys { mode: Mode::Pad, last: now, pressed: now, used: false, blind: false };
                     Verdict::Swallow
                 }
                 Mode::Plain => Verdict::Pass,
@@ -111,6 +122,7 @@ impl Keys {
                 Verdict::Pass
             }
             (Key::Esc, true) if self.mode == Mode::Pad => Verdict::Quit,
+            (Key::Esc, true) if self.mode == Mode::Chord && kind == Kind::Modifier => Verdict::Chord(VK_ESC),
             (Key::Esc, _) => Verdict::Pass,
             (Key::Other(vk), true) if matches!(self.mode, Mode::Pad | Mode::Chord) => {
                 self.mode = Mode::Chord;
@@ -124,6 +136,7 @@ impl Keys {
     pub fn expire(&mut self, now: Duration) {
         let limit = match self.mode {
             Mode::Pad => PAD_LOST,
+            Mode::Chord if self.blind => CHORD_LOST_BLIND,
             Mode::Chord => CHORD_LOST,
             Mode::Idle | Mode::Plain => return,
         };
@@ -205,13 +218,50 @@ mod tests {
         assert!(s.0.is_empty());
     }
 
-    #[test]
-    fn kisayolda_birakma_kacarsa_da_normale_doner() {
+    /// Sağ Ctrl + C yapılmış, Sağ Ctrl hâlâ basılı (veya bırakıldığı görülmemiş).
+    fn after_copy() -> Keys {
         let mut k = Keys::default();
         k.event(Key::Trigger, true, false, Kind::Modifier, ms(0));
         k.event(Key::Other(C), true, false, Kind::Modifier, ms(100));
         k.event(Key::Other(C), false, false, Kind::Modifier, ms(150));
+        k
+    }
+
+    #[test]
+    fn kisayollar_arasinda_beklemek_tusu_dusurmez() {
+        let v = b'V' as u16;
+        assert_eq!(after_copy().event(Key::Other(v), true, false, Kind::Modifier, ms(8000)), Verdict::Chord(v));
+    }
+
+    #[test]
+    fn kisayolda_birakma_kacarsa_da_normale_doner() {
+        assert_eq!(after_copy().event(Key::Other(C), true, false, Kind::Modifier, ms(10_500)), Verdict::Pass);
+    }
+
+    #[test]
+    fn hook_kor_kaldiysa_kisayol_daha_erken_biter() {
+        let mut k = after_copy();
+        k.mark_blind();
         assert_eq!(k.event(Key::Other(C), true, false, Kind::Modifier, ms(3500)), Verdict::Pass);
+    }
+
+    #[test]
+    fn korluk_sonraki_basisa_tasinmaz() {
+        let mut k = after_copy();
+        k.mark_blind();
+        k.event(Key::Trigger, false, false, Kind::Modifier, ms(200));
+        k.event(Key::Trigger, true, false, Kind::Modifier, ms(300));
+        k.event(Key::Other(C), true, false, Kind::Modifier, ms(400));
+        assert_eq!(k.event(Key::Other(C), true, false, Kind::Modifier, ms(5000)), Verdict::Chord(C));
+    }
+
+    #[test]
+    fn sag_ctrl_shift_esc_gorev_yoneticisini_acar() {
+        let mut k = Keys::default();
+        k.event(Key::Trigger, true, false, Kind::Modifier, ms(0));
+        k.event(Key::Modifier, true, false, Kind::Modifier, ms(50));
+        assert_eq!(k.event(Key::Esc, true, false, Kind::Modifier, ms(100)), Verdict::Chord(0x1B));
+        assert_eq!(k.event(Key::Esc, false, false, Kind::Modifier, ms(150)), Verdict::Pass);
     }
 
     #[test]

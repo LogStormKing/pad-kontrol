@@ -61,6 +61,7 @@ impl TryFrom<String> for Trigger {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub tus: Trigger,
     /// Caps Lock'u başka bir program (AutoHotkey) yönetiyor.
@@ -74,6 +75,7 @@ pub struct Config {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Edges {
     pub sol: f32,
     pub sag: f32,
@@ -82,6 +84,7 @@ pub struct Edges {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Feel {
     pub ses: f32,
     pub parlaklik: f32,
@@ -89,6 +92,7 @@ pub struct Feel {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Colors {
     pub ses: String,
     pub parlaklik: String,
@@ -97,6 +101,7 @@ pub struct Colors {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Button {
     pub ad: String,
     pub ikon: String,
@@ -104,6 +109,7 @@ pub struct Button {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Safety {
     pub kapat: Vec<String>,
 }
@@ -118,26 +124,28 @@ impl Config {
     }
 }
 
-/// `tus` satırını değiştirir, dosyanın geri kalanına (yorumlar dahil) dokunmaz.
+/// `tus` ayarını değiştirir, dosyanın geri kalanına (yorumlar ve satır sonları dahil) dokunmaz.
 fn with_trigger(text: &str, t: Trigger) -> String {
-    let line = format!("tus = \"{}\"", t.id());
+    let set = format!("tus = \"{}\"", t.id());
     let is_key = |l: &str| l.trim_start().strip_prefix("tus").is_some_and(|r| r.trim_start().starts_with('='));
-    let mut done = false;
-    let mut out: Vec<&str> = text
-        .lines()
-        .map(|l| {
-            if !done && is_key(l) {
-                done = true;
-                &line
-            } else {
-                l
-            }
-        })
-        .collect();
-    if !done {
-        out.insert(0, &line);
+    let mut out = String::new();
+    let mut lines = text.split_inclusive('\n');
+    for l in lines.by_ref() {
+        if !is_key(l) {
+            out += l;
+            continue;
+        }
+        let end = l.trim_end().len();
+        out += &set;
+        if let Some(note) = l[..end].find('#') {
+            out.push(' ');
+            out += &l[note..end];
+        }
+        out += &l[end..];
+        out.extend(lines);
+        return out;
     }
-    out.join("\n") + "\n"
+    format!("{set}\n{out}")
 }
 
 /// Yeni tuşu config.toml'a yazar; dosya bir sonraki kontrolde yeniden okunur.
@@ -166,6 +174,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     if !(1..=8).contains(&c.buton.len()) {
         return Err("1 ile 8 arasında buton olmalı".into());
+    }
+    for (name, v) in [("ses", c.his.ses), ("parlaklik", c.his.parlaklik)] {
+        if !(1.0..=1000.0).contains(&v) {
+            return Err(format!("his.{name} 1 ile 1000 arasında olmalı"));
+        }
     }
     if !(1..=200).contains(&c.his.sarma_adimi) {
         return Err("his.sarma_adimi 1 ile 200 arasında olmalı".into());
@@ -201,20 +214,27 @@ pub fn get() -> Arc<Config> {
     slot().read().unwrap().clone()
 }
 
+/// Dosya değiştiyse okuyup çözer. Okunamayan dosya (ör. başka program kilitlemiş)
+/// sonra yeniden denenir; hatalı dosya düzeltilene kadar bir kez bildirilir.
+fn read_changed(p: &Path, last: &mut Option<SystemTime>) -> Result<Option<Config>, String> {
+    let modified = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if modified == *last {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    *last = modified;
+    parse(text.trim_start_matches('\u{feff}')).map(Some)
+}
+
 /// Dosya değiştiyse yeniden okur. Hatalı dosyada eski ayarlar kalır.
 pub fn reload(last: &mut Option<SystemTime>) -> Result<(), String> {
     let p = path();
     if !p.exists() {
         std::fs::write(&p, DEFAULT).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-    if modified == *last {
-        return Ok(());
+    if let Some(c) = read_changed(&p, last)? {
+        *slot().write().unwrap() = Arc::new(c);
     }
-    *last = modified;
-    let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-    let c = parse(text.trim_start_matches('\u{feff}'))?;
-    *slot().write().unwrap() = Arc::new(c);
     Ok(())
 }
 
@@ -282,5 +302,51 @@ mod tests {
     #[test]
     fn hatali_renk_reddedilir() {
         assert!(parse(&DEFAULT.replace("#39C5BB", "turkuaz")).is_err());
+    }
+
+    #[test]
+    fn kilitli_dosya_kilit_acilinca_okunur() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("pad-kontrol-kilit-{}.toml", std::process::id()));
+        std::fs::write(&p, DEFAULT).unwrap();
+        let mut last = None;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let locked = read_changed(&p, &mut last);
+        drop(lock);
+        let after = read_changed(&p, &mut last);
+        std::fs::remove_file(&p).unwrap();
+        assert!(locked.is_err());
+        assert!(after.unwrap().is_some());
+    }
+
+    #[test]
+    fn hatali_dosya_bir_kez_bildirilir() {
+        let p = std::env::temp_dir().join(format!("pad-kontrol-hatali-{}.toml", std::process::id()));
+        std::fs::write(&p, "tus = 5").unwrap();
+        let mut last = None;
+        let (first, second) = (read_changed(&p, &mut last), read_changed(&p, &mut last));
+        std::fs::remove_file(&p).unwrap();
+        assert!(first.is_err());
+        assert!(second.unwrap().is_none());
+    }
+
+    #[test]
+    fn yanlis_yazilmis_ayar_reddedilir() {
+        assert!(parse(&DEFAULT.replace("caps_baska_programda =", "caps_baska_program =")).is_err());
+        assert!(parse(&DEFAULT.replace("[his]", "[his]\nhiz = 2")).is_err());
+    }
+
+    #[test]
+    fn anlamsiz_hassasiyet_reddedilir() {
+        for v in ["nan", "inf", "0.0", "-100.0", "1e9"] {
+            assert!(parse(&DEFAULT.replace("ses = 100.0", &format!("ses = {v}"))).is_err(), "ses = {v}");
+            assert!(parse(&DEFAULT.replace("parlaklik = 100.0", &format!("parlaklik = {v}"))).is_err(), "parlaklik = {v}");
+        }
+    }
+
+    #[test]
+    fn tus_yazmak_yorumu_ve_satir_sonlarini_korur() {
+        let new = with_trigger("# ayarlar\r\ntus = \"caps\" # benim notum\r\n[kenar]\r\n", Trigger(0xA3));
+        assert_eq!(new, "# ayarlar\r\ntus = \"sag-ctrl\" # benim notum\r\n[kenar]\r\n");
     }
 }

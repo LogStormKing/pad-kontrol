@@ -12,7 +12,7 @@ use windows::{
         Foundation::*,
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         Storage::FileSystem::*,
-        System::{Com::*, IO::DeviceIoControl},
+        System::{Com::*, IO::DeviceIoControl, SystemInformation::GetSystemDirectoryW},
         UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     },
     core::{HSTRING, PCWSTR, Result, w},
@@ -52,18 +52,51 @@ impl Action {
         }
     }
 
-    pub fn run(&self) {
+    /// Çalıştırılamadıysa false döner.
+    pub fn run(&self) -> bool {
         if dry() {
-            return;
+            return true;
         }
         match self {
             Action::Mute => {}
             Action::Keys(k) => send_keys(k),
-            Action::Run(p) => unsafe {
-                ShellExecuteW(None, w!("open"), &HSTRING::from(p.as_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-            },
+            Action::Run(p) => {
+                let (file, args) = split(p);
+                return open(file, args);
+            }
         }
+        true
     }
+}
+
+/// "program.exe argümanlar" yazısını ikiye böler. Boşluk içeren klasör, belge ve
+/// adresler tek parça kalır; tırnak içindeki ad da olduğu gibi alınır.
+fn split(s: &str) -> (&str, &str) {
+    if let Some((file, args)) = s.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        return (file, args.trim());
+    }
+    let lower = s.to_ascii_lowercase();
+    let program = [".exe ", ".bat ", ".cmd "].iter().filter_map(|e| lower.find(e).map(|i| i + e.len() - 1)).min();
+    let bare = s.find(' ').filter(|i| !has_folder(&s[..*i]));
+    program.or(bare).map_or((s, ""), |i| (&s[..i], s[i..].trim()))
+}
+
+/// Klasör veya adres (https:, ms-settings:) içeriyor mu?
+fn has_folder(s: &str) -> bool {
+    s.contains(['\\', '/', ':'])
+}
+
+/// Programı açar; açılamadıysa false döner. Klasörsüz adlar ("notepad.exe") çalışma klasöründe
+/// aranmaz: pad-kontrol'un yanına düşen sahte bir notepad.exe çalışmasın.
+pub fn open(file: &str, args: &str) -> bool {
+    let mut system = [0u16; MAX_PATH as usize];
+    let bare = !has_folder(file);
+    if bare {
+        unsafe { GetSystemDirectoryW(Some(&mut system)) };
+    }
+    let dir = if bare { PCWSTR(system.as_ptr()) } else { PCWSTR::null() };
+    let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file), &HSTRING::from(args), dir, SW_SHOWNORMAL) };
+    r.0 as isize > 32
 }
 
 fn vk(name: &str) -> Option<u16> {
@@ -196,9 +229,45 @@ mod tests {
     }
 
     #[test]
+    fn calisma_klasorune_dusen_program_calismaz() {
+        let name = format!("pad-kontrol-sahte-{}.exe", std::process::id());
+        let dir = std::env::temp_dir().join(&name[..name.len() - 4]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(std::env::var("WINDIR").unwrap() + "\\System32\\hostname.exe", dir.join(&name)).unwrap();
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let opened = open(&name, "");
+        std::env::set_current_dir(before).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!opened);
+    }
+
+    #[test]
     fn bozuk_eylem_hata_verir() {
         for s in ["", "ac:", "win+", "f99", "ş"] {
             assert!(Action::parse(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn program_argumandan_ayrilir() {
+        for (s, want) in [
+            ("notepad.exe", ("notepad.exe", "")),
+            ("notepad.exe C:\\notlar.txt", ("notepad.exe", "C:\\notlar.txt")),
+            ("wt -p Ubuntu", ("wt", "-p Ubuntu")),
+            ("C:\\Program Files\\Uygulama\\a.EXE --tam ekran", ("C:\\Program Files\\Uygulama\\a.EXE", "--tam ekran")),
+            ("\"C:\\Bir Klasör\\a\" -x", ("C:\\Bir Klasör\\a", "-x")),
+            // Argüman değil, adın parçası:
+            ("C:\\Program Files", ("C:\\Program Files", "")),
+            ("C:\\Belgelerim\\ders notu.pdf", ("C:\\Belgelerim\\ders notu.pdf", "")),
+            ("https://ornek.com/a b", ("https://ornek.com/a b", "")),
+        ] {
+            assert_eq!(split(s), want, "{s}");
+        }
+    }
+
+    #[test]
+    fn acilamayan_program_bildirilir() {
+        assert!(!Action::Run("pad-kontrol-olmayan-program.exe arg".into()).run());
     }
 }

@@ -1,3 +1,7 @@
 # Exe, Visual C++ çalışma zamanı kurulu olmayan bilgisayarlarda da açılsın.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # DLL'ler yalnızca System32'den yüklensin, exe'nin yanına düşen sahte bir hid.dll çalışmasın.
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+]

@@ -13,44 +13,51 @@ pub enum Touch {
 #[derive(Default)]
 pub struct Contacts {
     down: Vec<u32>,
+    /// Avuç içi sayılan temaslar. Kalkana kadar öyle kalır ve parmakları engellemez.
+    palms: Vec<u32>,
     primary: Option<u32>,
 }
 
 impl Contacts {
-    /// Ana parmak yalnızca pad boşken dokunan parmaktır. O kalkınca
+    /// Ana parmak yalnızca pad'de başka parmak yokken dokunan parmaktır. O kalkınca
     /// geride kalan parmak veya avuç içi yeni bir hareket başlatamaz.
     pub fn update(&mut self, id: u32, tip: bool, finger: bool, pos: (f32, f32)) -> Touch {
         if !tip {
             self.down.retain(|d| *d != id);
+            self.palms.retain(|p| *p != id);
             if self.primary == Some(id) {
                 self.primary = None;
                 return if finger { Touch::Lifted } else { Touch::Cancelled };
             }
             return Touch::None;
         }
-        if !self.down.contains(&id) {
-            // Kesintiden sonra başka bir temas geldi: eski parmağın kalkışı kaçmış.
-            if self.down.is_empty() && self.primary.is_some_and(|p| p != id) {
+        // Kesintiden sonra başka bir temas geldi: eski parmağın kalkışı kaçmış.
+        if self.down.is_empty() && self.primary.is_some_and(|p| p != id) {
+            self.primary = None;
+            return Touch::Cancelled;
+        }
+        if !finger && !self.palms.contains(&id) {
+            self.palms.push(id);
+        }
+        if self.palms.contains(&id) {
+            self.down.retain(|d| *d != id);
+            if self.primary == Some(id) {
                 self.primary = None;
                 return Touch::Cancelled;
             }
-            if self.down.is_empty() && finger {
+            return Touch::None;
+        }
+        if !self.down.contains(&id) {
+            if self.down.is_empty() {
                 self.primary = Some(id);
             }
             self.down.push(id);
         }
-        if self.primary != Some(id) {
-            return Touch::None;
-        }
-        if !finger {
-            self.primary = None;
-            return Touch::Cancelled;
-        }
-        Touch::At(pos.0, pos.1)
+        if self.primary == Some(id) { Touch::At(pos.0, pos.1) } else { Touch::None }
     }
 
     pub fn any(&self) -> bool {
-        !self.down.is_empty()
+        !self.down.is_empty() || !self.palms.is_empty()
     }
 
     pub fn ignore_current(&mut self) {
@@ -61,6 +68,7 @@ impl Contacts {
     /// geri gelirse kaldığı yerden sürer, diğerleri unutulur.
     pub fn forget(&mut self) {
         self.down.clear();
+        self.palms.clear();
     }
 }
 
@@ -93,6 +101,34 @@ mod tests {
         let mut c = Contacts::default();
         assert_eq!(c.update(1, true, false, P), Touch::None);
         assert_eq!(c.update(1, false, false, P), Touch::None);
+    }
+
+    #[test]
+    fn avuc_ici_dururken_parmak_calisir() {
+        let mut c = Contacts::default();
+        c.update(1, true, false, P);
+        assert_eq!(c.update(2, true, true, P), Touch::At(0.5, 0.1));
+        assert_eq!(c.update(1, true, false, P), Touch::None);
+        assert_eq!(c.update(2, false, true, P), Touch::Lifted);
+    }
+
+    #[test]
+    fn avuc_icine_donusen_temas_yeni_parmagi_engellemez() {
+        let mut c = Contacts::default();
+        c.update(1, true, true, P);
+        c.update(1, true, false, P);
+        assert_eq!(c.update(2, true, true, P), Touch::At(0.5, 0.1));
+        // Aygıt fikir değiştirse bile avuç içi kalkana kadar parmak sayılmaz.
+        c.update(2, false, true, P);
+        assert_eq!(c.update(1, true, true, P), Touch::None);
+    }
+
+    #[test]
+    fn kalkisi_kacan_avuc_sonraki_parmagi_engellemez() {
+        let mut c = Contacts::default();
+        c.update(1, true, false, P);
+        c.forget();
+        assert_eq!(c.update(1, true, true, P), Touch::At(0.5, 0.1));
     }
 
     #[test]
